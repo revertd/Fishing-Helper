@@ -1,4 +1,4 @@
--- Fishing Helper V13 - menu UI, random timing ranges, rarity catch timing, auto-sell, learn-your-cast
+-- Fishing Helper V13.1 - menu UI, random timing ranges, rarity catch timing, auto-sell, learn-your-cast
 -- Builds the panel immediately; finds the fishing UI only when it exists.
 print("[FishHelper] starting...")
 
@@ -73,6 +73,9 @@ local sellDueAt = nil
 local selling = false
 local sellMsg = ""
 local lastBagCount = nil
+local sellOnFull = true         -- sell right away when the game says the bag is full
+local bagFullAt = nil
+local bagFullCooldown = 0
 
 -- lake roam (idle-kick guard)
 local roamEnabled = false
@@ -905,6 +908,16 @@ local Sell = (function()
         return false
     end
 
+    -- the game runs slower while Roblox is in the background, so wait longer for its UI
+    local function patience(x)
+        if isFocused() then return x end
+        return x * 3
+    end
+
+    local function slog(msg)
+        print("[sell] " .. msg)
+    end
+
     local function waitFor(fn, timeout, alive)
         local t0 = os.clock()
         while os.clock() - t0 < timeout and (not alive or alive()) do
@@ -919,7 +932,10 @@ local Sell = (function()
         local t0 = os.clock()
         while os.clock() - t0 < timeout and alive() do
             local o = findGuiText(patterns, false)
-            if o and clickGui(o) then return true end
+            if o then
+                local clicked, how = clickGui(o)
+                if clicked then return true, how end
+            end
             task.wait(0.25)
         end
         return false
@@ -972,9 +988,10 @@ local Sell = (function()
         return ok and hit == nil
     end
 
-    local function planFrom(pos, target)
+    -- strict = never fall back to a straight line (used where walking off the island is possible)
+    local function planFrom(pos, target, strict)
         local pts = computePoints(pos, target)
-        if not pts then
+        if not pts and not strict then
             local offs = {
                 Vector3.new(4, 0, 0), Vector3.new(-4, 0, 0),
                 Vector3.new(0, 0, 4), Vector3.new(0, 0, -4),
@@ -984,17 +1001,17 @@ local Sell = (function()
                 if pts then break end
             end
         end
-        return pts or { { Position = target, Action = Enum.PathWaypointAction.Walk } }
+        if pts then return pts end
+        if strict then return nil end
+        return { { Position = target, Action = Enum.PathWaypointAction.Walk } }
     end
 
-    -- faster walking: skips waypoints that can be reached in a straight line, does not stop at
-    -- every waypoint, jumps when stuck and re-plans the path from where it got stuck
-    local function walkTo(target, stopDist, timeout, alive)
+    -- walks a list of waypoints without stopping at each one: skips waypoints that can be reached in a
+    -- straight line, jumps when stuck and asks replan() for a fresh path if still stuck
+    local function followRoute(points, target, stopDist, timeout, alive, replan)
         local _, hum, hrp = getChar()
-        if not (hum and hrp) or hum.Health <= 0 then return false, "no character" end
-        standUp(hum)
+        if not (hum and hrp) or hum.Health <= 0 then return false end
         local t0 = os.clock()
-        local points = planFrom(hrp.Position, target)
         local idx, replans = 1, 0
         local lastPos, lastCheck, stuck, lastMove = hrp.Position, os.clock(), 0, 0
         local lift = Vector3.new(0, 2, 0)
@@ -1029,14 +1046,14 @@ local Sell = (function()
             local reach = (pick == n) and math.max(stopDist, 2) or 3.5
             if flat(hrp.Position, wp.Position) < reach then idx = pick + 1 end
 
-            -- stuck recovery: jump first, then plan a fresh path from the current position
             if os.clock() - lastCheck > 0.7 then
                 if (hrp.Position - lastPos).Magnitude < 0.8 then
                     stuck = stuck + 1
                     hum.Jump = true
-                    if stuck >= 2 and replans < 3 then
+                    if stuck >= 2 and replan and replans < 3 then
                         replans = replans + 1
-                        points = planFrom(hrp.Position, target)
+                        local np = replan()
+                        if np then points = np end
                         idx, stuck = 1, 0
                     end
                 else
@@ -1046,6 +1063,16 @@ local Sell = (function()
             end
         end
         return flat(hrp.Position, target) <= stopDist + 2.5
+    end
+
+    local function walkTo(target, stopDist, timeout, alive, strict)
+        local _, hum, hrp = getChar()
+        if not (hum and hrp) or hum.Health <= 0 then return false, "no character" end
+        standUp(hum)
+        local points = planFrom(hrp.Position, target, strict)
+        if not points then return false, "no path" end
+        return followRoute(points, target, stopDist, timeout, alive,
+            function() return planFrom(hrp.Position, target, strict) end)
     end
     S.walkTo = walkTo
 
@@ -1098,14 +1125,14 @@ local Sell = (function()
         local tool = findBagTool()
         if tool and hum then
             pcall(function() hum:EquipTool(tool) end)
-            if waitFor(findBagTitle, 1.2, alive) then return true, "tool equipped" end
+            if waitFor(findBagTitle, patience(1.2), alive) then return true, "tool equipped" end
             pcall(function() tool:Activate() end)
-            if waitFor(findBagTitle, 1.5, alive) then return true, "tool activated" end
+            if waitFor(findBagTitle, patience(1.5), alive) then return true, "tool activated" end
         end
         local btn = findButtonByName(BAG_NAMES)
         if btn then
             clickGui(btn)
-            if waitFor(findBagTitle, 1.5, alive) then return true, "hotbar button" end
+            if waitFor(findBagTitle, patience(1.5), alive) then return true, "hotbar button" end
         end
         local bp = findButtonByName(BACKPACK_NAMES)
         if bp then
@@ -1114,7 +1141,7 @@ local Sell = (function()
             local item = findGuiText(BAG_NAMES, false)
             if item then
                 clickGui(item)
-                if waitFor(findBagTitle, 1.5, alive) then return true, "backpack panel" end
+                if waitFor(findBagTitle, patience(1.5), alive) then return true, "backpack panel" end
             end
         end
         return false, "bag not found, use Scan hotbar in the Test tab"
@@ -1225,6 +1252,49 @@ local Sell = (function()
         return false
     end
 
+    -------------------------------------------------------------- bag-full notification
+    local FULL_RULES = {
+        { "full", { "bag", "fish", "inventory", "backpack" } },
+        { "llen", { "bolsa", "peces", "mochila", "inventario" } },
+    }
+    local function looksFull(t)
+        for _, rule in ipairs(FULL_RULES) do
+            if t:find(rule[1], 1, true) then
+                for _, w in ipairs(rule[2]) do
+                    if t:find(w, 1, true) then return true end
+                end
+            end
+        end
+        return false
+    end
+
+    -- the "bag is full" text that pops up in the lower part of the screen, just above the hotbar
+    function S.findFullText()
+        local cam = workspace.CurrentCamera
+        local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+        for _, o in ipairs(PlayerGui:GetDescendants()) do
+            if o:IsA("TextLabel") and o.Text ~= "" and o.AbsolutePosition.Y > vs.Y * 0.6 then
+                local t = norm(o.Text)
+                if #t < 100 and looksFull(t) and shown(o) then return o end
+            end
+        end
+        return nil
+    end
+
+    -- prints every visible text in the lower part of the screen, to see what the game really says
+    function S.scanBottomText()
+        local cam = workspace.CurrentCamera
+        local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+        local n = 0
+        for _, o in ipairs(PlayerGui:GetDescendants()) do
+            if o:IsA("TextLabel") and o.Text ~= "" and o.AbsolutePosition.Y > vs.Y * 0.6 and shown(o) then
+                n = n + 1
+                print("[text]", o:GetFullName(), "|", o.Text, "| y=" .. math.floor(o.AbsolutePosition.Y))
+            end
+        end
+        return n
+    end
+
     -------------------------------------------------------------- diagnostics
     function S.scanHotbar()
         local n = 0
@@ -1270,6 +1340,102 @@ local Sell = (function()
     end
 
     -------------------------------------------------------------- the sell cycle
+    -------------------------------------------------------------- lake roam
+    local function groundAt(x, z, refY)
+        local ok, hit = pcall(function()
+            local params = RaycastParams.new()
+            params.FilterType = Enum.RaycastFilterType.Exclude
+            local ch = Player.Character
+            params.FilterDescendantsInstances = ch and { ch } or {}
+            return workspace:Raycast(Vector3.new(x, refY + 40, z), Vector3.new(0, -120, 0), params)
+        end)
+        if not ok or not hit then return nil end
+        if hit.Material == Enum.Material.Water then return nil end
+        if math.abs(hit.Position.Y - refY) > 6 then return nil end
+        return hit.Position.Y
+    end
+
+    -- points that hug the shore of the pond, built from the invisible fishing-water discs
+    local function pondRing(hrp, hum)
+        local circles, cx, cz = {}, 0, 0
+        local pond = workspace:FindFirstChild("FishPond")
+        local fw = pond and pond:FindFirstChild("FishingWater", true)
+        if fw then
+            for _, w in ipairs(fw:GetChildren()) do
+                if w:IsA("BasePart") then
+                    circles[#circles + 1] = {
+                        x = w.Position.X, z = w.Position.Z,
+                        r = math.max(w.Size.X, w.Size.Y, w.Size.Z) / 2,
+                    }
+                    cx = cx + w.Position.X
+                    cz = cz + w.Position.Z
+                end
+            end
+        end
+        if #circles == 0 then return nil end
+        cx, cz = cx / #circles, cz / #circles
+        local refY = hrp.Position.Y - (hum.HipHeight + hrp.Size.Y / 2)
+        local ring = {}
+        local N = 20
+        for k = 0, N - 1 do
+            local ang = k * 2 * math.pi / N
+            local dx, dz = math.cos(ang), math.sin(ang)
+            local reach = 0
+            for _, c in ipairs(circles) do
+                local ox, oz = cx - c.x, cz - c.z
+                local b = ox * dx + oz * dz
+                local disc = b * b - (ox * ox + oz * oz - c.r * c.r)
+                if disc >= 0 then
+                    local t = -b + math.sqrt(disc)
+                    if t > reach then reach = t end
+                end
+            end
+            -- stay a few studs off the water; use a nearer or farther spot if this one is not solid ground
+            for _, margin in ipairs({ 7, 10, 4 }) do
+                local px, pz = cx + dx * (reach + margin), cz + dz * (reach + margin)
+                local gy = groundAt(px, pz, refY)
+                if gy then
+                    ring[#ring + 1] = Vector3.new(px, gy, pz)
+                    break
+                end
+            end
+        end
+        return ring
+    end
+
+    -- one path to the nearest ring point, plus one closed lap around the whole ring.
+    -- Every leg must have a real navmesh path, so the route never cuts across edges or water.
+    local function buildLap(ring, startPos)
+        local n = #ring
+        if n < 5 then return nil end
+        local startIdx, bd = 1, math.huge
+        for i, pt in ipairs(ring) do
+            local d = flat(startPos, pt)
+            if d < bd then startIdx, bd = i, d end
+        end
+        local order = {}
+        for k = 0, n - 1 do order[#order + 1] = ring[(startIdx - 1 + k) % n + 1] end
+
+        local approach = computePoints(startPos, order[1])
+        if not approach then return nil end
+
+        local lap, cur, used = {}, order[1], 1
+        for k = 2, #order do
+            local pts = computePoints(cur, order[k])
+            if pts then
+                for i = 2, #pts do lap[#lap + 1] = pts[i] end
+                cur = order[k]
+                used = used + 1
+            end
+        end
+        local back = computePoints(cur, order[1])
+        if back then
+            for i = 2, #back do lap[#lap + 1] = back[i] end
+        end
+        if used < 5 or #lap < 8 then return nil end
+        return approach, lap, order[1]
+    end
+
     -- runs laps around the pond for a while (rod unequipped), then walks back and re-equips it
     function S.roam(alive, seconds)
         if roaming or selling then return end
@@ -1288,49 +1454,42 @@ local Sell = (function()
             pcall(function() hum:UnequipTools() end)
             task.wait(0.3)
 
-            -- centre of the pond from the invisible fishing-water parts
-            local center = hrp.Position
-            local pond = workspace:FindFirstChild("FishPond")
-            local fw = pond and pond:FindFirstChild("FishingWater", true)
-            if fw then
-                local sum, n = Vector3.new(0, 0, 0), 0
-                for _, w in ipairs(fw:GetChildren()) do
-                    if w:IsA("BasePart") then
-                        sum = sum + w.Position
-                        n = n + 1
-                    end
-                end
-                if n > 0 then center = sum / n end
-            end
-
-            local radius = 26
-            local ring = {}
-            for i = 0, 7 do
-                local ang = i * math.pi / 4
-                ring[#ring + 1] = Vector3.new(center.X + math.cos(ang) * radius, hrp.Position.Y,
-                    center.Z + math.sin(ang) * radius)
-            end
-            local start, bd = 1, math.huge
-            for i, pt in ipairs(ring) do
-                local d = flat(hrp.Position, pt)
-                if d < bd then start, bd = i, d end
-            end
-
             local tEnd = os.clock() + seconds
-            local i = start
-            moved = true
-            while alive() and os.clock() < tEnd do
-                walkTo(ring[i], 3, 8, function() return alive() and os.clock() < tEnd end)
-                i = i % #ring + 1
+            local aliveLap = function() return alive() and os.clock() < tEnd end
+            local ring = pondRing(hrp, hum)
+            local approach, lap, firstPt
+            if ring then approach, lap, firstPt = buildLap(ring, hrp.Position) end
+
+            if approach then
+                moved = true
+                followRoute(approach, firstPt, 3, 40, aliveLap, nil)
+                local lastPt = lap[#lap].Position
+                local laps = 0
+                while aliveLap() do
+                    local before = os.clock()
+                    followRoute(lap, lastPt, 3, 150, aliveLap, nil)
+                    laps = laps + 1
+                    if os.clock() - before < 2 then task.wait(0.5) end   -- never spin when blocked
+                end
+                roamMsg = "Roam finished (" .. laps .. " lap(s), " .. seconds .. " s)"
+            else
+                -- no safe route: just keep moving a little around the fishing spot
+                moved = true
+                while aliveLap() do
+                    hum.Jump = true
+                    task.wait(1.2)
+                    hum:MoveTo(hrp.Position + Vector3.new(math.random(-4, 4), 0, math.random(-4, 4)))
+                    task.wait(1.2)
+                end
+                roamMsg = "Roam: no safe lap found, moved on the spot"
             end
-            roamMsg = "Roam finished (" .. seconds .. " s)"
         end)
         if not ok then roamMsg = "Roam error: " .. tostring(err) end
 
         if moved and savedCF then
             state = "Roaming: walking back"
             pcall(function()
-                walkTo(savedCF.Position, 2.5, 45, function() return true end)
+                walkTo(savedCF.Position, 2.5, 45, function() return true end, true)
                 restoreFacing(savedCF, savedCam)
             end)
         end
@@ -1350,24 +1509,34 @@ local Sell = (function()
         local cam = workspace.CurrentCamera
         local savedCam = cam and cam.CFrame
         local moved = false
+        slog("start" .. (force and " (forced)" or "") .. (isFocused() and "" or ", Roblox is in the background"))
 
         local ok, err = pcall(function()
             if not hrp then sellMsg = "Sell: no character" return end
 
             state = "Selling: opening the fish bag"
             local opened, how = S.openBag(alive)
-            if not opened then sellMsg = "Sell: could not open the fish bag (" .. tostring(how) .. ")" return end
-            local count, max = S.readBagCount()
-            if not count then
-                sellMsg = "Sell: could not read the bag count"
+            slog("open bag: " .. tostring(opened) .. " (" .. tostring(how) .. ")")
+            local count, max
+            if opened then
+                count, max = S.readBagCount()
+                slog("bag count: " .. tostring(count) .. "/" .. tostring(max))
                 S.closeBag()
+            end
+            -- a forced run (bag-full text) sells even if the bag could not be read
+            if not opened and not force then
+                sellMsg = "Sell: could not open the fish bag (" .. tostring(how) .. ")"
                 return
             end
-            lastBagCount = count
-            S.closeBag()
+            if not count and not force then
+                sellMsg = "Sell: could not read the bag count"
+                return
+            end
+            if count then lastBagCount = count end
             if not force and count < sellQuota then
                 sellMsg = "Bag " .. count .. "/" .. tostring(max or 50) .. ": below the quota of "
                     .. sellQuota .. ", back to fishing"
+                slog(sellMsg)
                 return
             end
             if not alive() then return end
@@ -1380,42 +1549,62 @@ local Sell = (function()
             state = "Selling: walking to the fisherman"
             moved = true
             local stop = math.clamp((prompt.MaxActivationDistance or 10) - 3, 3, 9)
-            if not walkTo(npcPos, stop, 40, alive) then
+            if not walkTo(npcPos, stop, patience(40), alive) then
                 sellMsg = "Sell: could not reach the fisherman"
+                slog(sellMsg)
                 return
             end
+            slog("arrived at the fisherman")
 
             state = "Selling: talking to the fisherman"
             task.wait(0.4)
             if not triggerPrompt(prompt) then sellMsg = "Sell: could not use the Talk prompt" return end
+            slog("talk prompt triggered")
 
-            local first = waitClickText(OPT1, 5, alive)
+            state = "Selling: dialogue 1/3"
+            local first, how1 = waitClickText(OPT1, patience(5), alive)
             if not first and keypress and keyrelease and isFocused() then
                 keypress(0x45)
                 task.wait((prompt.HoldDuration or 0) + 0.35)
                 keyrelease(0x45)
-                first = waitClickText(OPT1, 6, alive)
+                first, how1 = waitClickText(OPT1, patience(6), alive)
             end
-            if not first then sellMsg = "Sell: dialogue option 1 not found" return end
-            task.wait(0.7)
-            if not waitClickText(OPT2, 7, alive) then sellMsg = "Sell: dialogue option 2 not found" return end
-            task.wait(0.7)
-            if not waitClickText(OPT3, 7, alive) then sellMsg = "Sell: dialogue option 3 not found" return end
-            task.wait(0.7)
-            sellMsg = "Sold " .. count .. " fish"
+            if not first then sellMsg = "Sell: dialogue option 1 not found" slog(sellMsg) return end
+            slog("option 1 clicked via " .. tostring(how1))
+            task.wait(patience(0.7))
+
+            state = "Selling: dialogue 2/3"
+            local second, how2 = waitClickText(OPT2, patience(7), alive)
+            if not second then sellMsg = "Sell: dialogue option 2 not found" slog(sellMsg) return end
+            slog("option 2 clicked via " .. tostring(how2))
+            task.wait(patience(0.7))
+
+            state = "Selling: dialogue 3/3"
+            local third, how3 = waitClickText(OPT3, patience(7), alive)
+            if not third then sellMsg = "Sell: dialogue option 3 not found" slog(sellMsg) return end
+            slog("option 3 clicked via " .. tostring(how3))
+            task.wait(patience(0.7))
+            sellMsg = count and ("Sold " .. count .. " fish") or "Sold the fish"
+            slog(sellMsg)
         end)
-        if not ok then sellMsg = "Sell error: " .. tostring(err) end
+        if not ok then
+            sellMsg = "Sell error: " .. tostring(err)
+            slog(sellMsg)
+        end
 
         if moved and savedCF then
             state = "Selling: walking back"
             pcall(function()
-                walkTo(savedCF.Position, 2.5, 45, function() return true end)
+                walkTo(savedCF.Position, 2.5, patience(45), function() return true end)
                 restoreFacing(savedCF, savedCam)
             end)
+            slog("back at the fishing spot")
         end
         equipTool(S.findRod() or prevTool)
         task.wait(0.8)
         sellDueAt = os.clock() + sellInterval
+        bagFullAt = nil
+        bagFullCooldown = os.clock() + 25
         selling = false
         task.wait(0.3)
     end
@@ -1467,9 +1656,12 @@ local function loop(id)
                 needCast = true
             end
 
-            if Running and runId == id and sellEnabled and sellDueAt and os.clock() >= sellDueAt
-                and not selling and not minigameActive() then
-                Sell.run(function() return Running and runId == id end, false)
+            local dueTimer = sellEnabled and sellDueAt and os.clock() >= sellDueAt
+            local dueFull = sellEnabled and sellOnFull and bagFullAt and os.clock() - bagFullAt < 180
+                and os.clock() >= bagFullCooldown
+            if Running and runId == id and (dueTimer or dueFull) and not selling and not roaming
+                and not minigameActive() then
+                Sell.run(function() return Running and runId == id end, (not dueTimer) and dueFull and true or false)
                 needCast = true
                 castAt = nil
             end
@@ -1558,7 +1750,7 @@ local Persist = (function()
             keys = { toggle = binds.toggle.Name, hide = binds.hide.Name },
             recast = { min = recastRange.min, max = recastRange.max },
             catch = {},
-            sell = { enabled = sellEnabled, interval = sellInterval, quota = sellQuota },
+            sell = { enabled = sellEnabled, interval = sellInterval, quota = sellQuota, onFull = sellOnFull },
             roam = { enabled = roamEnabled, every = roamEvery, length = roamFor },
             preset = presetName,
             hitMode = hitMode,
@@ -1606,6 +1798,7 @@ local Persist = (function()
             end
             if type(data.sell) == "table" then
                 if type(data.sell.enabled) == "boolean" then sellEnabled = data.sell.enabled end
+                if type(data.sell.onFull) == "boolean" then sellOnFull = data.sell.onFull end
                 sellInterval = num(data.sell.interval, 30, 300, sellInterval)
                 sellQuota = num(data.sell.quota, 1, 50, sellQuota)
             end
@@ -2373,6 +2566,9 @@ sliderRefs.sellInterval = slider(pFish, { name = "Check interval", min = 30, max
 sliderRefs.sellQuota = slider(pFish, { name = "Fish quota", min = 1, max = 50, step = 1, a = sellQuota,
     fmt = function(v) return v .. " fish" end,
     onChange = function(v) sellQuota = v end })
+button(pFish, function() return "Sell at once on the bag-full text: " .. (sellOnFull and "ON" or "OFF") end, function()
+    sellOnFull = not sellOnFull
+end, function() return sellOnFull end)
 label(pFish, "When the timer runs out the bot opens the Fish Bag. If it holds at least the quota, it walks to the fisherman, sells everything, walks back and carries on fishing.", 12, false)
 
 section(pFish, "Lake roam (idle-kick guard)")
@@ -2507,6 +2703,14 @@ end)
 button(pTest, "Scan hotbar and tools (prints to console)", function()
     local n = Sell.scanHotbar()
     testMsg = "Hotbar scan printed (" .. n .. " buttons)"
+end)
+
+button(pTest, "Check for the bag-full text now", function()
+    local o = Sell.findFullText()
+    testMsg = o and ("Bag-full text found: " .. o.Text) or "No bag-full text on screen right now"
+end)
+button(pTest, "Print all text in the lower screen (console)", function()
+    testMsg = "Printed " .. Sell.scanBottomText() .. " text line(s) to the console"
 end)
 
 section(pTest, "Lake roam")
@@ -2714,6 +2918,16 @@ findCheckWindow = function()
     return nil
 end
 
+task.spawn(function()
+    while gui.Parent do
+        if sellEnabled and sellOnFull and not selling then
+            local o = Sell.findFullText()
+            if o then bagFullAt = os.clock() end
+        end
+        task.wait(0.5)
+    end
+end)
+
 playAlert = function()
     pcall(function()
         local snd = Instance.new("Sound")
@@ -2774,6 +2988,9 @@ task.spawn(function()
         }
         if checkOpen then
             lines[#lines + 1] = "<font color='#ffb8b8'>Fishing Check is open: answer it yourself</font>"
+        end
+        if bagFullAt and os.clock() - bagFullAt < 180 then
+            lines[#lines + 1] = "<font color='#ffd27a'>Bag-full text seen: selling at the next chance</font>"
         end
         if castMsg ~= "" then lines[#lines + 1] = castMsg end
         if sellMsg ~= "" then lines[#lines + 1] = sellMsg end
