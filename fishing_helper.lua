@@ -1,4 +1,4 @@
--- Fishing Helper V13.1 - menu UI, random timing ranges, rarity catch timing, auto-sell, learn-your-cast
+-- Fishing Helper V14 - menu UI, random timing ranges, rarity catch timing, auto-sell, learn-your-cast
 -- Builds the panel immediately; finds the fishing UI only when it exists.
 print("[FishHelper] starting...")
 
@@ -988,6 +988,14 @@ local Sell = (function()
         return ok and hit == nil
     end
 
+    -- walking into a bench would sit the character down: switch the Seated state off while we walk
+    local function setSit(hum, enabled)
+        if hum then
+            pcall(function() hum:SetStateEnabled(Enum.HumanoidStateType.Seated, enabled) end)
+        end
+    end
+    S.setSit = setSit
+
     -- strict = never fall back to a straight line (used where walking off the island is possible)
     local function planFrom(pos, target, strict)
         local pts = computePoints(pos, target)
@@ -1008,7 +1016,7 @@ local Sell = (function()
 
     -- walks a list of waypoints without stopping at each one: skips waypoints that can be reached in a
     -- straight line, jumps when stuck and asks replan() for a fresh path if still stuck
-    local function followRoute(points, target, stopDist, timeout, alive, replan)
+    local function followRoute(points, target, stopDist, timeout, alive, replan, lapMode)
         local _, hum, hrp = getChar()
         if not (hum and hrp) or hum.Health <= 0 then return false end
         local t0 = os.clock()
@@ -1017,7 +1025,7 @@ local Sell = (function()
         local lift = Vector3.new(0, 2, 0)
 
         while alive() and os.clock() - t0 < timeout do
-            if flat(hrp.Position, target) <= stopDist then return true end
+            if not lapMode and flat(hrp.Position, target) <= stopDist then return true end
             if hum.SeatPart or hum.Sit then
                 standUp(hum)
                 lastMove = 0
@@ -1027,7 +1035,7 @@ local Sell = (function()
 
             local feetY = hrp.Position.Y - (hum.HipHeight + hrp.Size.Y / 2)
             local pick = idx
-            for j = idx + 1, math.min(idx + 6, n) do
+            for j = idx + 1, math.min(idx + (lapMode and 0 or 6), n) do
                 local wj, wprev = points[j], points[j - 1]
                 if wj.Action == Enum.PathWaypointAction.Jump
                     or wprev.Action == Enum.PathWaypointAction.Jump then break end
@@ -1076,19 +1084,42 @@ local Sell = (function()
     end
     S.walkTo = walkTo
 
-    local function restoreFacing(savedCF, savedCam)
+    local function restoreFacing(savedCF, savedCam, camType)
         local _, _, hrp = getChar()
         if hrp and savedCF then
             hrp.CFrame = CFrame.new(hrp.Position) * (savedCF - savedCF.Position)
         end
         local cam = workspace.CurrentCamera
         if cam and savedCam then
-            local prevType = cam.CameraType
             cam.CameraType = Enum.CameraType.Scriptable
             cam.CFrame = savedCam
             task.wait(0.2)
-            cam.CameraType = prevType
+            cam.CameraType = camType or Enum.CameraType.Custom
+        elseif cam and camType then
+            cam.CameraType = camType
         end
+    end
+
+    -- puts the camera where the fisherman and the dialogue are in clear view
+    local function frameNpc(target, hrp)
+        local cam = workspace.CurrentCamera
+        if not cam or not hrp then return false end
+        local focus = target + Vector3.new(0, 2.5, 0)
+        local away = Vector3.new(hrp.Position.X - target.X, 0, hrp.Position.Z - target.Z)
+        if away.Magnitude < 0.5 then away = Vector3.new(0, 0, 1) end
+        away = away.Unit
+        for _, deg in ipairs({ 0, 25, -25, 50, -50, 80, -80, 120, -120 }) do
+            local dir = CFrame.Angles(0, math.rad(deg), 0) * away
+            local camPos = focus + dir * 11 + Vector3.new(0, 3.5, 0)
+            if rayClear(focus + dir * 2.5, camPos) then
+                cam.CameraType = Enum.CameraType.Scriptable
+                cam.CFrame = CFrame.lookAt(camPos, focus)
+                return true
+            end
+        end
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CFrame.lookAt(focus + away * 9 + Vector3.new(0, 4, 0), focus)
+        return true
     end
 
     local function equipTool(tool)
@@ -1322,25 +1353,31 @@ local Sell = (function()
 
     -- walks to the fisherman and back without selling (for testing the path)
     function S.walkTrip(alive)
-        local _, _, hrp = getChar()
+        local _, hum, hrp = getChar()
         if not hrp then return false, "no character" end
         local savedCF = hrp.CFrame
         local cam = workspace.CurrentCamera
         local savedCam = cam and cam.CFrame
+        local savedCamType = cam and cam.CameraType
         local prompt = S.findNpcPrompt()
         if not prompt then return false, "fisherman prompt not found" end
         local pos = S.promptPos(prompt)
         if not pos then return false, "could not locate the fisherman" end
         local stop = math.clamp((prompt.MaxActivationDistance or 10) - 3, 3, 9)
+        setSit(hum, false)
         local ok = walkTo(pos, stop, 40, alive)
+        if ok then frameNpc(pos, hrp) end
         task.wait(1)
         walkTo(savedCF.Position, 2.5, 45, function() return true end)
-        restoreFacing(savedCF, savedCam)
+        restoreFacing(savedCF, savedCam, savedCamType)
+        setSit(hum, true)
         return ok, ok and "trip done" or "could not reach the fisherman"
     end
 
     -------------------------------------------------------------- the sell cycle
     -------------------------------------------------------------- lake roam
+    local ROAM_MARGIN = 14           -- studs between the water and the loop (clears the benches and trees)
+
     local function groundAt(x, z, refY)
         local ok, hit = pcall(function()
             local params = RaycastParams.new()
@@ -1355,7 +1392,14 @@ local Sell = (function()
         return hit.Position.Y
     end
 
-    -- points that hug the shore of the pond, built from the invisible fishing-water discs
+    local function nearSeat(seats, x, z, d)
+        for _, p in ipairs(seats) do
+            if (p.X - x) ^ 2 + (p.Z - z) ^ 2 < d * d then return true end
+        end
+        return false
+    end
+
+    -- points of one closed loop around the pond, built from the invisible fishing-water discs
     local function pondRing(hrp, hum)
         local circles, cx, cz = {}, 0, 0
         local pond = workspace:FindFirstChild("FishPond")
@@ -1374,9 +1418,18 @@ local Sell = (function()
         end
         if #circles == 0 then return nil end
         cx, cz = cx / #circles, cz / #circles
+
+        local seats = {}
+        for _, o in ipairs(workspace:GetDescendants()) do
+            if o:IsA("Seat") or o:IsA("VehicleSeat") then
+                local sp = o.Position
+                if (sp.X - cx) ^ 2 + (sp.Z - cz) ^ 2 < 70 * 70 then seats[#seats + 1] = sp end
+            end
+        end
+
         local refY = hrp.Position.Y - (hum.HipHeight + hrp.Size.Y / 2)
         local ring = {}
-        local N = 20
+        local N = 36
         for k = 0, N - 1 do
             local ang = k * 2 * math.pi / N
             local dx, dz = math.cos(ang), math.sin(ang)
@@ -1390,11 +1443,11 @@ local Sell = (function()
                     if t > reach then reach = t end
                 end
             end
-            -- stay a few studs off the water; use a nearer or farther spot if this one is not solid ground
-            for _, margin in ipairs({ 7, 10, 4 }) do
+            -- same loop distance everywhere; nearer/farther only where the spot is not solid ground or is on a seat
+            for _, margin in ipairs({ ROAM_MARGIN, ROAM_MARGIN - 3, ROAM_MARGIN + 4, ROAM_MARGIN - 6 }) do
                 local px, pz = cx + dx * (reach + margin), cz + dz * (reach + margin)
                 local gy = groundAt(px, pz, refY)
-                if gy then
+                if gy and not nearSeat(seats, px, pz, 5) then
                     ring[#ring + 1] = Vector3.new(px, gy, pz)
                     break
                 end
@@ -1403,11 +1456,11 @@ local Sell = (function()
         return ring
     end
 
-    -- one path to the nearest ring point, plus one closed lap around the whole ring.
-    -- Every leg must have a real navmesh path, so the route never cuts across edges or water.
+    -- one path to the nearest ring point plus one closed lap. Every leg needs a real navmesh path,
+    -- so the route never cuts across edges or water.
     local function buildLap(ring, startPos)
         local n = #ring
-        if n < 5 then return nil end
+        if n < 12 then return nil end
         local startIdx, bd = 1, math.huge
         for i, pt in ipairs(ring) do
             local d = flat(startPos, pt)
@@ -1432,7 +1485,7 @@ local Sell = (function()
         if back then
             for i = 2, #back do lap[#lap + 1] = back[i] end
         end
-        if used < 5 or #lap < 8 then return nil end
+        if used < math.floor(n * 0.6) or #lap < 20 then return nil end
         return approach, lap, order[1]
     end
 
@@ -1446,12 +1499,14 @@ local Sell = (function()
         local savedCF = hrp and hrp.CFrame
         local cam = workspace.CurrentCamera
         local savedCam = cam and cam.CFrame
+        local savedCamType = cam and cam.CameraType
         local moved = false
 
         local ok, err = pcall(function()
             if not (hum and hrp) then roamMsg = "Roam: no character" return end
             state = "Roaming around the pond"
             pcall(function() hum:UnequipTools() end)
+            setSit(hum, false)
             task.wait(0.3)
 
             local tEnd = os.clock() + seconds
@@ -1460,29 +1515,21 @@ local Sell = (function()
             local approach, lap, firstPt
             if ring then approach, lap, firstPt = buildLap(ring, hrp.Position) end
 
-            if approach then
-                moved = true
-                followRoute(approach, firstPt, 3, 40, aliveLap, nil)
-                local lastPt = lap[#lap].Position
-                local laps = 0
-                while aliveLap() do
-                    local before = os.clock()
-                    followRoute(lap, lastPt, 3, 150, aliveLap, nil)
-                    laps = laps + 1
-                    if os.clock() - before < 2 then task.wait(0.5) end   -- never spin when blocked
-                end
-                roamMsg = "Roam finished (" .. laps .. " lap(s), " .. seconds .. " s)"
-            else
-                -- no safe route: just keep moving a little around the fishing spot
-                moved = true
-                while aliveLap() do
-                    hum.Jump = true
-                    task.wait(1.2)
-                    hum:MoveTo(hrp.Position + Vector3.new(math.random(-4, 4), 0, math.random(-4, 4)))
-                    task.wait(1.2)
-                end
-                roamMsg = "Roam: no safe lap found, moved on the spot"
+            if not approach then
+                roamMsg = "Roam skipped: could not build a safe loop around the pond"
+                return
             end
+            moved = true
+            followRoute(approach, firstPt, 3, 40, aliveLap, nil, false)
+            local lastPt = lap[#lap].Position
+            local laps = 0
+            while aliveLap() do
+                local before = os.clock()
+                followRoute(lap, lastPt, 3, 180, aliveLap, nil, true)
+                laps = laps + 1
+                if os.clock() - before < 1 then break end        -- blocked: do not spin
+            end
+            roamMsg = "Roam finished (" .. laps .. " lap(s), " .. seconds .. " s)"
         end)
         if not ok then roamMsg = "Roam error: " .. tostring(err) end
 
@@ -1490,9 +1537,10 @@ local Sell = (function()
             state = "Roaming: walking back"
             pcall(function()
                 walkTo(savedCF.Position, 2.5, 45, function() return true end, true)
-                restoreFacing(savedCF, savedCam)
+                restoreFacing(savedCF, savedCam, savedCamType)
             end)
         end
+        setSit(hum, true)
         equipTool(S.findRod() or prevTool)
         task.wait(0.8)
         roamDueAt = os.clock() + roamEvery
@@ -1503,16 +1551,18 @@ local Sell = (function()
         if selling or roaming then return end
         selling = true
         sellMsg = ""
-        local ch, _, hrp = getChar()
+        local ch, hum, hrp = getChar()
         local prevTool = ch and ch:FindFirstChildOfClass("Tool")
         local savedCF = hrp and hrp.CFrame
         local cam = workspace.CurrentCamera
         local savedCam = cam and cam.CFrame
+        local savedCamType = cam and cam.CameraType
         local moved = false
         slog("start" .. (force and " (forced)" or "") .. (isFocused() and "" or ", Roblox is in the background"))
 
         local ok, err = pcall(function()
             if not hrp then sellMsg = "Sell: no character" return end
+            setSit(hum, false)
 
             state = "Selling: opening the fish bag"
             local opened, how = S.openBag(alive)
@@ -1555,6 +1605,8 @@ local Sell = (function()
                 return
             end
             slog("arrived at the fisherman")
+            frameNpc(npcPos, hrp)               -- camera on the NPC, dialogue unobstructed
+            task.wait(0.3)
 
             state = "Selling: talking to the fisherman"
             task.wait(0.4)
@@ -1596,10 +1648,11 @@ local Sell = (function()
             state = "Selling: walking back"
             pcall(function()
                 walkTo(savedCF.Position, 2.5, patience(45), function() return true end)
-                restoreFacing(savedCF, savedCam)
+                restoreFacing(savedCF, savedCam, savedCamType)
             end)
             slog("back at the fishing spot")
         end
+        setSit(hum, true)
         equipTool(S.findRod() or prevTool)
         task.wait(0.8)
         sellDueAt = os.clock() + sellInterval
@@ -2014,10 +2067,28 @@ else
     rootStroke.Thickness = 6
     rootStroke.Parent = root
 end
-local function rescale()
+-- the whole window is one scaled unit: the scale follows the viewport, and the window is kept on screen
+local function viewport()
     local cam = workspace.CurrentCamera
-    local vs = cam and cam.ViewportSize or Vector2.new(1280, 720)
-    uiScale.Scale = math.clamp(math.min(vs.X / 1100, vs.Y / 700), 0.6, 1.25)
+    return cam and cam.ViewportSize or Vector2.new(1920, 1080)
+end
+local function clampWindow()
+    local vs = viewport()
+    local size, pos = holder.AbsoluteSize, holder.AbsolutePosition
+    local dx, dy = 0, 0
+    if pos.X < 0 then dx = -pos.X elseif pos.X + size.X > vs.X then dx = vs.X - (pos.X + size.X) end
+    if pos.Y < 0 then dy = -pos.Y elseif pos.Y + size.Y > vs.Y then dy = vs.Y - (pos.Y + size.Y) end
+    if dx ~= 0 or dy ~= 0 then
+        holder.Position = UDim2.new(holder.Position.X.Scale, holder.Position.X.Offset + dx,
+            holder.Position.Y.Scale, holder.Position.Y.Offset + dy)
+    end
+end
+local function rescale()
+    local vs = viewport()
+    local sc = math.clamp(math.min(vs.Y / 880, vs.X / 1500), 0.5, 1.8)
+    sc = math.min(sc, vs.X * 0.95 / 640, vs.Y * 0.95 / 440)   -- never larger than the screen
+    uiScale.Scale = sc
+    clampWindow()
 end
 rescale()
 if workspace.CurrentCamera then
@@ -2083,6 +2154,7 @@ end))
 ---------------------------------------------------------------- widgets
 local dynButtons = {}
 local themedFills = {}
+local checks = {}
 local applyTheme
 
 local function styleButton(b, stroke, active)
@@ -2199,7 +2271,7 @@ local function button(page, text, onClick, isActive)
 end
 
 local function slider(page, cfg)
-    -- cfg: name, dot (Color3), min, max, step, range (bool), a (value or low), b (high),
+    -- cfg: name, dot (Color3), rainbow, min, max, step, range (bool), a (value or low), b (high),
     --      fmt(v) -> text, onChange(a [, b])
     local minV, maxV = cfg.min, cfg.max
     local step = cfg.step or 1
@@ -2207,14 +2279,14 @@ local function slider(page, cfg)
     local fmt = cfg.fmt or function(v) return v .. " s" end
     local va, vb = cfg.a, cfg.b or cfg.a
     local dotColor = cfg.dot
+    local hasDot = (dotColor ~= nil) or (cfg.rainbow and true or false)
 
     local holderF = Instance.new("Frame")
-    holderF.Size = UDim2.new(1, 0, 0, 46)
+    holderF.Size = UDim2.new(1, 0, 0, 34)
     holderF.BackgroundTransparency = 1
     holderF.LayoutOrder = nextOrd()
     holderF.Parent = page
 
-    local hasDot = (dotColor ~= nil) or (cfg.rainbow and true or false)
     local dot
     if cfg.rainbow and rainbowAsset then
         dot = Instance.new("ImageLabel")          -- smooth rainbow disc from your reference image
@@ -2239,56 +2311,68 @@ local function slider(page, cfg)
             rg.Parent = dot
         end
     end
-    dot.Size = UDim2.fromOffset(13, 13)
+    dot.Size = UDim2.fromOffset(12, 12)
     dot.Position = UDim2.fromOffset(0, 3)
     dot.Visible = hasDot
     dot.Parent = holderF
-    corner(dot, 7)
+    corner(dot, 6)
     local dotStroke = Instance.new("UIStroke")
     dotStroke.Color = Color3.fromRGB(60, 62, 66)
     dotStroke.Thickness = 1
     dotStroke.Parent = dot
 
     local title = Instance.new("TextLabel")
-    title.Position = UDim2.fromOffset(hasDot and 20 or 0, 0)
-    title.Size = UDim2.new(1, hasDot and -20 or 0, 0, 20)
+    title.Position = UDim2.fromOffset(hasDot and 18 or 0, 0)
+    title.Size = UDim2.new(0.6, hasDot and -18 or 0, 0, 18)
     title.BackgroundTransparency = 1
-    title.TextColor3 = C.white
-    title.Font = Enum.Font.GothamBold
+    title.Text = cfg.name
+    title.TextColor3 = C.sub
+    title.Font = Enum.Font.GothamMedium
     title.TextSize = 13
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.Parent = holderF
 
+    local valueLbl = Instance.new("TextLabel")       -- right-aligned numeric readout
+    valueLbl.AnchorPoint = Vector2.new(1, 0)
+    valueLbl.Position = UDim2.new(1, 0, 0, 0)
+    valueLbl.Size = UDim2.new(0.4, 0, 0, 18)
+    valueLbl.BackgroundTransparency = 1
+    valueLbl.TextColor3 = C.white
+    valueLbl.Font = Enum.Font.GothamBold
+    valueLbl.TextSize = 12
+    valueLbl.TextXAlignment = Enum.TextXAlignment.Right
+    valueLbl.Parent = holderF
+
     local trackF = Instance.new("Frame")
-    trackF.Position = UDim2.new(0, 0, 0, 30)
-    trackF.Size = UDim2.new(1, 0, 0, 8)
+    trackF.Position = UDim2.new(0, 0, 0, 25)
+    trackF.Size = UDim2.new(1, 0, 0, 4)
     trackF.BackgroundColor3 = C.track
     trackF.BorderSizePixel = 0
     trackF.Parent = holderF
-    corner(trackF, 4)
+    corner(trackF, 2)
     local fill = Instance.new("Frame")
     fill.BackgroundColor3 = C.tile
     themedFills[#themedFills + 1] = fill
     fill.BorderSizePixel = 0
     fill.Parent = trackF
-    corner(fill, 4)
+    corner(fill, 2)
 
     local function makeKnob()
         local k = Instance.new("Frame")
-        k.Size = UDim2.fromOffset(16, 16)
+        k.Size = UDim2.fromOffset(10, 10)
         k.AnchorPoint = Vector2.new(0.5, 0.5)
         k.BackgroundColor3 = C.white
         k.BorderSizePixel = 0
         k.Parent = trackF
-        corner(k, 8)
+        corner(k, 5)
         return k
     end
     local knob1 = makeKnob()
     local knob2 = isRange and makeKnob() or nil
 
     local hit = Instance.new("TextButton")
-    hit.Position = UDim2.new(0, -6, 0, 24)
-    hit.Size = UDim2.new(1, 12, 0, 20)
+    hit.Position = UDim2.new(0, -5, 0, 17)
+    hit.Size = UDim2.new(1, 10, 0, 20)
     hit.BackgroundTransparency = 1
     hit.Text = ""
     hit.AutoButtonColor = false
@@ -2305,11 +2389,11 @@ local function slider(page, cfg)
             fill.Position = UDim2.new(f1, 0, 0, 0)
             fill.Size = UDim2.new(f2 - f1, 0, 1, 0)
             knob2.Position = UDim2.new(f2, 0, 0.5, 0)
-            title.Text = cfg.name .. ":  " .. fmt(va) .. "  to  " .. fmt(vb)
+            valueLbl.Text = fmt(va) .. " - " .. fmt(vb)
         else
             fill.Position = UDim2.new(0, 0, 0, 0)
             fill.Size = UDim2.new(f1, 0, 1, 0)
-            title.Text = cfg.name .. ":  " .. fmt(va)
+            valueLbl.Text = fmt(va)
         end
         knob1.Position = UDim2.new(f1, 0, 0.5, 0)
     end
@@ -2364,6 +2448,135 @@ local function slider(page, cfg)
         if isRange then cfg.onChange(va, vb) else cfg.onChange(va) end
     end
     return handle
+end
+
+-- compact checkbox (optionally with a keybind badge on the right)
+local function checkbox(page, labelText, onClick, isOn, badgeFn)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 24)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrd()
+    row.Parent = page
+
+    local box = Instance.new("Frame")
+    box.Size = UDim2.fromOffset(15, 15)
+    box.Position = UDim2.fromOffset(0, 4)
+    box.BackgroundColor3 = C.track
+    box.BorderSizePixel = 0
+    box.Parent = row
+    corner(box, 3)
+    local bs = Instance.new("UIStroke")
+    bs.Color = Color3.fromRGB(150, 154, 160)
+    bs.Thickness = 1
+    bs.Parent = box
+    local tick = Instance.new("Frame")
+    tick.AnchorPoint = Vector2.new(0.5, 0.5)
+    tick.Position = UDim2.fromScale(0.5, 0.5)
+    tick.Size = UDim2.fromOffset(7, 7)
+    tick.BackgroundColor3 = C.white
+    tick.BorderSizePixel = 0
+    tick.Visible = false
+    tick.Parent = box
+    corner(tick, 2)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Position = UDim2.fromOffset(23, 0)
+    lbl.Size = UDim2.new(1, -23, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = labelText
+    lbl.TextColor3 = C.white
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local badge
+    if badgeFn then
+        badge = Instance.new("TextLabel")
+        badge.AnchorPoint = Vector2.new(1, 0.5)
+        badge.Position = UDim2.new(1, 0, 0.5, 0)
+        badge.Size = UDim2.fromOffset(0, 18)
+        badge.AutomaticSize = Enum.AutomaticSize.X
+        badge.BackgroundColor3 = C.track
+        badge.TextColor3 = C.sub
+        badge.Font = Enum.Font.GothamBold
+        badge.TextSize = 11
+        badge.Text = badgeFn()
+        badge.Parent = row
+        corner(badge, 3)
+        local bp = Instance.new("UIPadding")
+        bp.PaddingLeft = UDim.new(0, 6)
+        bp.PaddingRight = UDim.new(0, 6)
+        bp.Parent = badge
+    end
+
+    local hit = Instance.new("TextButton")
+    hit.Size = UDim2.fromScale(1, 1)
+    hit.BackgroundTransparency = 1
+    hit.Text = ""
+    hit.AutoButtonColor = false
+    hit.ZIndex = 3
+    hit.Parent = row
+    track(hit.MouseButton1Click:Connect(function()
+        onClick()
+        refreshAll()
+    end))
+    checks[#checks + 1] = { box = box, tick = tick, isOn = isOn, badge = badge, badgeFn = badgeFn }
+end
+
+-- label on the left, key badge on the right (click the badge, then press the new key)
+local function keyRow(page, labelText, which)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 26)
+    row.BackgroundTransparency = 1
+    row.LayoutOrder = nextOrd()
+    row.Parent = page
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -90, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = labelText
+    lbl.TextColor3 = C.white
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local b = Instance.new("TextButton")
+    b.AnchorPoint = Vector2.new(1, 0.5)
+    b.Position = UDim2.new(1, 0, 0.5, 0)
+    b.Size = UDim2.fromOffset(0, 22)
+    b.AutomaticSize = Enum.AutomaticSize.X
+    b.BackgroundColor3 = C.tile
+    b.TextColor3 = C.white
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 12
+    b.AutoButtonColor = true
+    b.Parent = row
+    corner(b, 4)
+    local bpad = Instance.new("UIPadding")
+    bpad.PaddingLeft = UDim.new(0, 10)
+    bpad.PaddingRight = UDim.new(0, 10)
+    bpad.Parent = b
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = C.white
+    stroke.Thickness = 2
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    stroke.Enabled = false
+    stroke.Parent = b
+    dynButtons[#dynButtons + 1] = {
+        b = b, stroke = stroke,
+        text = function()
+            if listening == which then return "press a key..." end
+            return binds[which].Name
+        end,
+        active = function() return listening == which end,
+    }
+    track(b.MouseButton1Click:Connect(function()
+        listening = which
+        refreshAll()
+    end))
+    refreshAll()
 end
 
 ---------------------------------------------------------------- pages and menu tiles
@@ -2466,6 +2679,12 @@ applyTheme = function()
         t.BackgroundColor3 = a and sel or tile
         t.BackgroundTransparency = 1 - (a and theme.Highlight.op or theme.Buttons.op) / 100
     end
+    for _, cb in ipairs(checks) do
+        local on = cb.isOn() and true or false
+        cb.box.BackgroundColor3 = on and sel or C.track
+        cb.tick.Visible = on
+        if cb.badgeFn then cb.badge.Text = cb.badgeFn() end
+    end
     for _, f in ipairs(themedFills) do f.BackgroundColor3 = tile end
 end
 
@@ -2475,6 +2694,7 @@ track(RunService.Heartbeat:Connect(function()
     if holder.Visible and t - lastThemeTick > 0.04 then
         lastThemeTick = t
         applyTheme()
+        clampWindow()
     end
 end))
 end -- theme
@@ -2522,8 +2742,8 @@ local pHome = pages.Home
 section(pHome, "Fishing status")
 local bigStatus = label(pHome, "Idle", 18, true)
 local infoLbl = label(pHome, "", 13, false, true)
-button(pHome, function() return Running and "Stop auto fishing" or "Start auto fishing" end,
-    toggleRunning, function() return Running end)
+checkbox(pHome, "Auto fishing", toggleRunning, function() return Running end,
+    function() return binds.toggle.Name end)
 
 ---------------------------------------------------------------- FISHING
 local pFish = pages.Fishing
@@ -2531,8 +2751,8 @@ local applyingPreset = false
 local sliderRefs = {}
 
 section(pFish, "Auto fishing")
-button(pFish, function() return Running and "Stop (casts + completes the minigame)" or "Start (casts + completes the minigame)" end,
-    toggleRunning, function() return Running end)
+checkbox(pFish, "Auto fishing (casts + completes the minigame)", toggleRunning, function() return Running end,
+    function() return binds.toggle.Name end)
 button(pFish, "Learn cast (click, then cast once)", function() task.spawn(startLearning) end)
 
 section(pFish, "Time between catching and casting again")
@@ -2556,7 +2776,7 @@ for _, r in ipairs(RARITIES) do
 end
 
 section(pFish, "Auto-sell")
-button(pFish, function() return "Auto-sell: " .. (sellEnabled and "ON" or "OFF") end, function()
+checkbox(pFish, "Auto-sell", function()
     sellEnabled = not sellEnabled
     sellDueAt = os.clock() + sellInterval
 end, function() return sellEnabled end)
@@ -2566,13 +2786,13 @@ sliderRefs.sellInterval = slider(pFish, { name = "Check interval", min = 30, max
 sliderRefs.sellQuota = slider(pFish, { name = "Fish quota", min = 1, max = 50, step = 1, a = sellQuota,
     fmt = function(v) return v .. " fish" end,
     onChange = function(v) sellQuota = v end })
-button(pFish, function() return "Sell at once on the bag-full text: " .. (sellOnFull and "ON" or "OFF") end, function()
+checkbox(pFish, "Sell at once on the bag-full text", function()
     sellOnFull = not sellOnFull
 end, function() return sellOnFull end)
 label(pFish, "When the timer runs out the bot opens the Fish Bag. If it holds at least the quota, it walks to the fisherman, sells everything, walks back and carries on fishing.", 12, false)
 
 section(pFish, "Lake roam (idle-kick guard)")
-button(pFish, function() return "Lake roam: " .. (roamEnabled and "ON" or "OFF") end, function()
+checkbox(pFish, "Lake roam", function()
     roamEnabled = not roamEnabled
     roamDueAt = os.clock() + roamEvery
     presetName = nil
@@ -2724,7 +2944,7 @@ end)
 section(pTest, "Fishing Check window")
 local checkLbl = label(pTest, "", 13, false, true)
 label(pTest, "The script never answers this check. While it is open the bot pauses and plays an alert sound, so you can answer it yourself; it carries on afterwards.", 12, false)
-button(pTest, function() return "Alert sound: " .. (alertOn and "ON" or "OFF") end, function()
+checkbox(pTest, "Alert sound when the Fishing Check opens", function()
     alertOn = not alertOn
     if alertOn then playAlert() end
 end, function() return alertOn end)
@@ -2745,14 +2965,8 @@ local testLbl = label(pTest, "", 13, false)
 do
 local pSet = pages.Settings
 section(pSet, "Keybinds")
-button(pSet, function()
-    if listening == "toggle" then return "Press a key..." end
-    return "Start/Stop autofish key: " .. binds.toggle.Name .. "  (click to change)"
-end, function() listening = "toggle" end, function() return listening == "toggle" end)
-button(pSet, function()
-    if listening == "hide" then return "Press a key..." end
-    return "Show/Hide menu key: " .. binds.hide.Name .. "  (click to change)"
-end, function() listening = "hide" end, function() return listening == "hide" end)
+keyRow(pSet, "Start/Stop autofish", "toggle")
+keyRow(pSet, "Show/Hide menu", "hide")
 label(pSet, "Avoid F9, F10, F11, F12 and Escape: Roblox uses them itself. Escape cancels a rebind.", 12, false)
 
 section(pSet, "Presets")
@@ -2849,10 +3063,8 @@ for _, key in ipairs(THEME_KEYS) do
     label(pSet, THEME_LABELS[key], 13, true)
     local refs = {}
     refs.box, refs.prev = colorRow(pSet, key)
-    button(pSet, function()
-        return theme[key].rainbow and "Colour mode: Rainbow  (click for custom colour)"
-            or "Colour mode: Custom  (click for Rainbow)"
-    end, function() theme[key].rainbow = not theme[key].rainbow end, function() return theme[key].rainbow end)
+    checkbox(pSet, "Rainbow", function() theme[key].rainbow = not theme[key].rainbow end,
+        function() return theme[key].rainbow end)
     refs.bri = slider(pSet, { name = "Brightness", min = 0, max = 200, step = 5, a = theme[key].bri, fmt = pct,
         onChange = function(v) theme[key].bri = v end })
     refs.sat = slider(pSet, { name = "Saturation", min = 0, max = 200, step = 5, a = theme[key].sat, fmt = pct,
